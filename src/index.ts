@@ -1329,7 +1329,7 @@ async function fetchFavoriteComicPage(page: number, orderBy: string) {
           offset: (page - 1) * CLOUD_FAVORITE_PAGE_SIZE,
           orderBy,
           asc: true,
-          status: "ALL",
+          status: "",
           readProgress: "ALL",
         },
       },

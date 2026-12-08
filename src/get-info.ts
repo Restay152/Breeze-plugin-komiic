@@ -104,7 +104,7 @@ export function buildPluginInfo(): PluginInfo {
     iconUrl:
       "https://raw.githubusercontent.com/deretame/Breeze-plugin-komiic/main/assets/app_icon.webp",
     describe: "Komiic 漫画源插件",
-    version: "0.1.1",
+    version: "0.1.2",
     home: "https://github.com/deretame/Breeze-plugin-komiic",
     updateUrl: "https://api.github.com/repos/deretame/Breeze-plugin-komiic/releases/latest",
     npmName: "breeze-plugin-komiic",
