@@ -71,30 +71,31 @@ export const categoryScene: ComicListScene = {
   },
 };
 
-export const cloudFavoriteScene: ComicListScene = {
-  title: "云端收藏",
-  source: PLUGIN_ID,
-  body: {
-    type: "pluginPagedComicList",
-    request: {
-      fnPath: "getCloudFavoriteData",
-      core: {},
-      extern: {
-        source: "cloudFavorite",
-        folderId: "__default__",
-        order: "DATE_UPDATED",
+export type CloudFavoriteSource = "favorites" | "bookshelf";
+
+export function buildCloudFavoriteScene(favoriteSource: CloudFavoriteSource): ComicListScene {
+  const extern = {
+    source: "cloudFavorite",
+    favoriteSource,
+    order: favoriteSource === "favorites" ? "COMIC_DATE_UPDATED" : "DATE_UPDATED",
+  };
+  return {
+    title: favoriteSource === "favorites" ? "喜爱列表" : "书柜",
+    source: PLUGIN_ID,
+    body: {
+      type: "pluginPagedComicList",
+      request: {
+        fnPath: "getCloudFavoriteData",
+        core: {},
+        extern,
       },
     },
-  },
-  filter: {
-    fnPath: "getCloudFavoriteFilterBundle",
-    extern: {
-      source: "cloudFavorite",
-      folderId: "__default__",
-      order: "DATE_UPDATED",
+    filter: {
+      fnPath: "getCloudFavoriteFilterBundle",
+      extern,
     },
-  },
-};
+  };
+}
 
 export function buildPluginInfo(): PluginInfo {
   return {
@@ -103,7 +104,7 @@ export function buildPluginInfo(): PluginInfo {
     iconUrl:
       "https://raw.githubusercontent.com/deretame/Breeze-plugin-komiic/main/assets/app_icon.webp",
     describe: "Komiic 漫画源插件",
-    version: "0.1.0",
+    version: "0.1.1",
     home: "https://github.com/deretame/Breeze-plugin-komiic",
     updateUrl: "https://api.github.com/repos/deretame/Breeze-plugin-komiic/releases/latest",
     npmName: "breeze-plugin-komiic",
@@ -144,10 +145,8 @@ export function buildPluginInfo(): PluginInfo {
         id: "cloudFavorite",
         title: "云端收藏",
         action: {
-          type: "openComicList" as const,
-          payload: {
-            scene: cloudFavoriteScene,
-          },
+          type: "openCloudFavorite" as const,
+          payload: { title: "云端收藏" },
         },
       },
     ],

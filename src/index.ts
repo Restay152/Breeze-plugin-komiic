@@ -41,7 +41,14 @@ import {
   createMetadataActionList,
   toStringMap,
 } from "./common";
-import { buildPluginInfo, categoryScene, cloudFavoriteScene, rankingScene, recentScene } from "./get-info";
+import {
+  buildCloudFavoriteScene,
+  buildPluginInfo,
+  categoryScene,
+  rankingScene,
+  recentScene,
+  type CloudFavoriteSource,
+} from "./get-info";
 
 type BasePayload = {
   extern?: Record<string, unknown>;
@@ -94,6 +101,7 @@ type KomiicComic = {
   monthViews?: number;
   views?: number;
   favoriteCount?: number;
+  isFavorite?: boolean;
   lastChapterUpdate?: string;
   status?: string;
   authors?: Array<{ id?: string; name?: string }>;
@@ -191,9 +199,11 @@ const AUTH_ACCOUNT_CONFIG_KEY = "auth.account";
 const AUTH_PASSWORD_CONFIG_KEY = "auth.password";
 const AUTH_TOKEN_CONFIG_KEY = "auth.token";
 const RECOMMEND_ENABLED_CONFIG_KEY = "feature.recommend.enabled";
+const CLOUD_FAVORITE_SOURCE_CONFIG_KEY = "feature.cloudFavorite.source";
 const REQUEST_TIMEOUT_MS = 30000;
 const SEARCH_PAGE_SIZE = 20;
 const CATEGORY_PAGE_SIZE = 30;
+const CLOUD_FAVORITE_PAGE_SIZE = 30;
 const DEFAULT_USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
@@ -255,6 +265,10 @@ const CATEGORY_STATUS_OPTIONS = [
   { label: "完結", value: "END" },
 ] as const;
 const DEFAULT_FAVORITE_FOLDER_ID = "__default__";
+const FAVORITE_SORT_OPTIONS = [
+  { label: "更新时间", value: "COMIC_DATE_UPDATED" },
+  { label: "加入时间", value: "FAVORITE_ADDED" },
+] as const;
 
 let authTokenCache: string | null = null;
 let authTokenInitPromise: Promise<string> | null = null;
@@ -426,6 +440,15 @@ async function loadRecommendEnabled() {
     .trim()
     .toLowerCase();
   return value === "true" || value === "1" || value === "yes";
+}
+
+async function loadCloudFavoriteSource(sceneSource?: unknown): Promise<CloudFavoriteSource> {
+  const raw = await pluginConfig.load(CLOUD_FAVORITE_SOURCE_CONFIG_KEY, "favorites");
+  const source = decodeConfigString(raw) === "bookshelf" ? "bookshelf" : "favorites";
+  if ((sceneSource === "favorites" || sceneSource === "bookshelf") && sceneSource !== source) {
+    throw new Error("云收藏来源已切换，请刷新云收藏主页或重新打开列表");
+  }
+  return source;
 }
 
 async function loadAuthToken() {
@@ -955,7 +978,7 @@ async function searchComicsByKeyword(keyword: string) {
   return toStringMap(data.searchComicsAndAuthors);
 }
 
-async function fetchComicByIds(ids: string[]) {
+async function fetchComicByIds(ids: string[], includeFavoriteStatus = false) {
   const uniqueIds = Array.from(
     new Set(ids.map((item) => String(item ?? "").trim()).filter(Boolean)),
   );
@@ -981,12 +1004,24 @@ async function fetchComicByIds(ids: string[]) {
           views
           favoriteCount
           lastChapterUpdate
+          ${includeFavoriteStatus ? "isFavorite" : ""}
         }
       }`,
     ),
-    { skipAuth: true },
+    { skipAuth: !includeFavoriteStatus },
   );
   return Array.isArray(data.comicByIds) ? data.comicByIds : [];
+}
+
+async function fetchDetailComic(comicId: string, favoriteSource: CloudFavoriteSource) {
+  if (favoriteSource === "favorites" && (await loadAuthToken())) {
+    try {
+      return await fetchComicByIds([comicId], true);
+    } catch {
+      // 登录失效时仍允许查看公开详情。收藏操作会重新验证账号状态。
+    }
+  }
+  return fetchComicByIds([comicId]);
 }
 
 async function fetchComicBasicsByIds(ids: string[]) {
@@ -1191,7 +1226,7 @@ async function fetchComicFolderIds(comicId: string) {
 
 async function addComicToFolder(comicId: string, folderId: string) {
   await ensureAuthenticated();
-  await queryGraphQl<{ addComicToFolder: boolean }>(
+  const data = await queryGraphQl<{ addComicToFolder: boolean }>(
     createGraphQlQuery(
       "addComicToFolder",
       {
@@ -1203,11 +1238,14 @@ async function addComicToFolder(comicId: string, folderId: string) {
       }`,
     ),
   );
+  if (data.addComicToFolder !== true) {
+    throw new Error("添加到书柜失败");
+  }
 }
 
 async function removeComicFromFolder(comicId: string, folderId: string) {
   await ensureAuthenticated();
-  await queryGraphQl<{ removeComicToFolder: boolean }>(
+  const data = await queryGraphQl<{ removeComicToFolder: boolean }>(
     createGraphQlQuery(
       "removeComicToFolder",
       {
@@ -1219,6 +1257,9 @@ async function removeComicFromFolder(comicId: string, folderId: string) {
       }`,
     ),
   );
+  if (data.removeComicToFolder !== true) {
+    throw new Error("从书柜移除失败");
+  }
 }
 
 async function createFolder(name: string) {
@@ -1257,8 +1298,8 @@ async function fetchFolderComicIds(page: number, folderId: string, orderBy: stri
       {
         folderId,
         pagination: {
-          limit: CATEGORY_PAGE_SIZE,
-          offset: (page - 1) * CATEGORY_PAGE_SIZE,
+          limit: CLOUD_FAVORITE_PAGE_SIZE,
+          offset: (page - 1) * CLOUD_FAVORITE_PAGE_SIZE,
           orderBy,
           status: "",
           asc: true,
@@ -1275,6 +1316,66 @@ async function fetchFolderComicIds(page: number, folderId: string, orderBy: stri
   return Array.isArray(ids)
     ? ids.map((item: string) => String(item ?? "").trim()).filter(Boolean)
     : [];
+}
+
+async function fetchFavoriteComicPage(page: number, orderBy: string) {
+  await ensureAuthenticated();
+  const data = await queryGraphQl<{ favoritesV2: Array<{ comicId?: string } | null> }>(
+    createGraphQlQuery(
+      "favoritesQuery",
+      {
+        pagination: {
+          limit: CLOUD_FAVORITE_PAGE_SIZE,
+          offset: (page - 1) * CLOUD_FAVORITE_PAGE_SIZE,
+          orderBy,
+          asc: true,
+          status: "ALL",
+          readProgress: "ALL",
+        },
+      },
+      `query favoritesQuery($pagination: Pagination!) {
+        favoritesV2(pagination: $pagination) { comicId }
+      }`,
+    ),
+  );
+  if (!Array.isArray(data.favoritesV2)) {
+    throw new Error("接口未返回喜爱列表");
+  }
+  return {
+    ids: data.favoritesV2.map((item) => String(item?.comicId ?? "").trim()).filter(Boolean),
+    hasReachedMax: data.favoritesV2.length < CLOUD_FAVORITE_PAGE_SIZE,
+  };
+}
+
+async function setFavorite(comicId: string, favorited: boolean) {
+  if (favorited) {
+    const data = await queryGraphQl<{ addFavorite: { id?: string } | null }>(
+      createGraphQlQuery(
+        "addFavorite",
+        { comicId, followAuthors: false },
+        `mutation addFavorite($comicId: ID!, $followAuthors: Boolean) {
+          addFavorite(comicId: $comicId, followAuthors: $followAuthors) { id }
+        }`,
+      ),
+    );
+    if (!data.addFavorite?.id) {
+      throw new Error("加入喜爱列表失败");
+    }
+    return;
+  }
+
+  const data = await queryGraphQl<{ removeFavorite: boolean }>(
+    createGraphQlQuery(
+      "removeFavorite",
+      { comicId },
+      `mutation removeFavorite($comicId: ID!) {
+        removeFavorite(comicId: $comicId)
+      }`,
+    ),
+  );
+  if (data.removeFavorite !== true) {
+    throw new Error("从喜爱列表移除失败");
+  }
 }
 
 async function fetchCommentsByComicId(comicId: string, page: number) {
@@ -1370,6 +1471,13 @@ async function resolveFavoriteFolderId(folderId: string) {
   }
   const folders = await fetchFolders();
   return getFirstFolderId(folders);
+}
+
+function readFavoriteOrder(value: unknown) {
+  return (
+    FAVORITE_SORT_OPTIONS.find((option) => option.value === value)?.value ??
+    FAVORITE_SORT_OPTIONS[0].value
+  );
 }
 
 async function getInfo(): Promise<PluginInfo> {
@@ -1617,8 +1725,35 @@ async function getHomeRankingFilterBundle(): Promise<FilterBundleContract> {
 }
 
 async function getCloudFavoriteFilterBundle(
-  payload: { extern?: Record<string, unknown> } = {},
+  payload: CloudFavoritePayload = {},
 ): Promise<FilterBundleContract> {
+  const extern = toStringMap(payload.extern);
+  const favoriteSource = await loadCloudFavoriteSource(extern.favoriteSource);
+  if (favoriteSource === "favorites") {
+    const order = readFavoriteOrder(payload.order ?? extern.order);
+    return {
+      source: PLUGIN_ID,
+      scheme: {
+        version: "1.0.0",
+        type: "filter",
+        title: "喜爱列表筛选",
+        fields: [
+          {
+            key: "order",
+            kind: "choice",
+            label: "排序",
+            options: FAVORITE_SORT_OPTIONS.map(({ label, value }) => ({
+              label,
+              value,
+              result: { extern: { order: value } },
+            })),
+          },
+        ],
+      },
+      data: { values: { order } },
+    };
+  }
+
   try {
     await ensureAuthenticated();
   } catch (e) {
@@ -1634,12 +1769,11 @@ async function getCloudFavoriteFilterBundle(
     };
   }
 
-  const extern = toStringMap(payload.extern);
   const folders = await fetchFolders();
+  const folderId = String(payload.folderId ?? extern.folderId ?? "").trim();
   const selectedFolderId =
-    String(toStringMap(payload)["folderId"] ?? extern["folderId"] ?? "").trim() ||
-    getFirstFolderId(folders) ||
-    DEFAULT_FAVORITE_FOLDER_ID;
+    folders.find((item) => String(item.id ?? "").trim() === folderId)?.id ??
+    (getFirstFolderId(folders) || DEFAULT_FAVORITE_FOLDER_ID);
   const folderOptions = folders.map((item: KomiicFolder) => ({
     label: String(item.name ?? "").trim() || "未命名收藏夹",
     value: String(item.id ?? "").trim(),
@@ -1697,7 +1831,7 @@ async function getCloudFavoriteFilterBundle(
     data: {
       values: {
         folderId: selectedFolderId,
-        order: String(toStringMap(payload)["order"] ?? extern["order"] ?? "DATE_UPDATED"),
+        order: String(payload.order ?? extern.order ?? "DATE_UPDATED"),
         folders: folders.map((item: KomiicFolder) => ({
           id: String(item.id ?? "").trim(),
           name: String(item.name ?? "").trim() || "未命名收藏夹",
@@ -1716,32 +1850,7 @@ async function getCloudFavoriteSceneBundle(): Promise<ComicListSceneBundleContra
       version: "1.0.0",
       type: "comicListSceneBundle",
     },
-    data: {
-      scene: {
-        title: "云端收藏",
-        source: PLUGIN_ID,
-        body: {
-          type: "pluginPagedComicList",
-          request: {
-            fnPath: "getCloudFavoriteData",
-            core: {},
-            extern: {
-              source: "cloudFavorite",
-              folderId: DEFAULT_FAVORITE_FOLDER_ID,
-              order: "DATE_UPDATED",
-            },
-          },
-        },
-        filter: {
-          fnPath: "getCloudFavoriteFilterBundle",
-          extern: {
-            source: "cloudFavorite",
-            folderId: DEFAULT_FAVORITE_FOLDER_ID,
-            order: "DATE_UPDATED",
-          },
-        },
-      },
-    },
+    data: { scene: buildCloudFavoriteScene(await loadCloudFavoriteSource()) },
   };
 }
 
@@ -1752,28 +1861,27 @@ async function getComicDetail(payload: ComicDetailPayload = {}): Promise<ComicDe
     throw new Error("comicId 不能为空");
   }
 
-  const recommendEnabled = await loadRecommendEnabled();
+  const [recommendEnabled, favoriteSource] = await Promise.all([
+    loadRecommendEnabled(),
+    loadCloudFavoriteSource(),
+  ]);
   const recommendIdsPromise = recommendEnabled
     ? fetchRecommendIds(comicId)
     : Promise.resolve([] as string[]);
-  const [recommendIds, chapters, favoriteFolderIds, totalComments] = await Promise.all([
+  const [recommendIds, chapters, favoriteFolderIds, totalComments, comicList] = await Promise.all([
     recommendIdsPromise,
     fetchChaptersByComicId(comicId),
-    fetchComicFolderIds(comicId).catch(() => [] as string[]),
+    favoriteSource === "bookshelf" ? fetchComicFolderIds(comicId).catch(() => []) : [],
     fetchCommentCountByComicId(comicId).catch(() => 0),
+    fetchDetailComic(comicId, favoriteSource),
   ]);
-  const [comicList, recommendComics] = await Promise.all([
-    fetchComicByIds([comicId]),
-    recommendIds.length ? fetchComicBasicsByIds(recommendIds) : [],
-  ]);
+  const recommendComics = recommendIds.length ? await fetchComicBasicsByIds(recommendIds) : [];
 
   const targetComic =
     comicList.find((item) => String(item.id ?? "").trim() === comicId) ?? comicList[0];
   if (!targetComic) {
     throw new Error("未找到漫画详情");
   }
-
-  console.log(targetComic);
 
   const recommend = recommendComics
     .filter((item) => String(item.id ?? "").trim() !== comicId)
@@ -1867,7 +1975,10 @@ async function getComicDetail(payload: ComicDetailPayload = {}): Promise<ComicDe
     totalViews: toNumber(targetComic.views, 0),
     totalLikes: toNumber(targetComic.favoriteCount, 0),
     totalComments,
-    isFavourite: favoriteFolderIds.length > 0,
+    isFavourite:
+      favoriteSource === "favorites"
+        ? targetComic.isFavorite === true
+        : favoriteFolderIds.length > 0,
     isLiked: false,
     allowComments: true,
     allowLike: false,
@@ -2055,29 +2166,25 @@ async function getReadSnapshot(payload: ReadSnapshotPayload = {}): Promise<ReadS
 async function getCloudFavoriteData(
   payload: CloudFavoritePayload = {},
 ): Promise<ComicPagedListContract> {
-  console.log("getCloudFavoriteData", payload);
   const extern = toStringMap(payload.extern);
   const page = Math.max(1, toNumber(payload.page ?? extern.page, 1));
-  const folderId = await resolveFavoriteFolderId(
-    String(payload.folderId ?? extern.folderId ?? DEFAULT_FAVORITE_FOLDER_ID),
-  );
-  const order = String(payload.order ?? extern.order ?? "DATE_UPDATED").trim() || "DATE_UPDATED";
-  if (!folderId) {
-    return {
-      source: PLUGIN_ID,
-      extern: payload.extern ?? null,
-      scheme: {
-        version: "1.0.0",
-        type: "cloudFavoriteFeed",
-        card: "comic",
-      },
-      data: {
-        hasReachedMax: true,
-        items: [],
-      },
-    };
+  const favoriteSource = await loadCloudFavoriteSource(extern.favoriteSource);
+  let ids: string[];
+  let hasReachedMax: boolean;
+  if (favoriteSource === "favorites") {
+    ({ ids, hasReachedMax } = await fetchFavoriteComicPage(
+      page,
+      readFavoriteOrder(payload.order ?? extern.order),
+    ));
+  } else {
+    const folderId = await resolveFavoriteFolderId(
+      String(payload.folderId ?? extern.folderId ?? DEFAULT_FAVORITE_FOLDER_ID),
+    );
+    const order = String(payload.order ?? extern.order ?? "DATE_UPDATED").trim() || "DATE_UPDATED";
+    ids = folderId ? await fetchFolderComicIds(page, folderId, order) : [];
+    hasReachedMax = ids.length < CLOUD_FAVORITE_PAGE_SIZE;
   }
-  const ids = await fetchFolderComicIds(page, folderId, order);
+
   const comics = ids.length ? await fetchComicByIds(ids) : [];
   const idOrder = new Map(ids.map((id, index) => [id, index]));
   const items = comics
@@ -2098,7 +2205,7 @@ async function getCloudFavoriteData(
       card: "comic",
     },
     data: {
-      hasReachedMax: items.length < CATEGORY_PAGE_SIZE,
+      hasReachedMax,
       items,
     },
   };
@@ -2168,8 +2275,23 @@ async function toggleFavorite(payload: ToggleFavoritePayload = {}): Promise<Togg
     throw new Error("comicId 不能为空");
   }
 
-  const currentFavorite = Boolean(payload.currentFavorite);
-  if (!currentFavorite) {
+  const favoriteSource = await loadCloudFavoriteSource();
+  const favorited = !payload.currentFavorite;
+  if (favoriteSource === "favorites") {
+    await ensureAuthenticated();
+    const comics = await fetchComicByIds([comicId], true);
+    const isFavorite = comics.find((comic) => String(comic.id) === comicId)?.isFavorite;
+    if (typeof isFavorite !== "boolean") {
+      throw new Error("无法确认漫画的喜爱状态");
+    }
+    if (isFavorite !== favorited) {
+      await setFavorite(comicId, favorited);
+    }
+    return { favorited, nextStep: "none" };
+  }
+
+  const folderIds = await fetchComicFolderIds(comicId);
+  if (favorited && folderIds.length === 0) {
     let folders = await fetchFolders();
     if (!folders.length) {
       const created = await createFolder("默认收藏夹");
@@ -2184,23 +2306,18 @@ async function toggleFavorite(payload: ToggleFavoritePayload = {}): Promise<Togg
       throw new Error("未找到可用收藏夹");
     }
     await addComicToFolder(comicId, targetFolderId);
-    return {
-      favorited: true,
-      nextStep: "none",
-    };
+  } else if (!favorited) {
+    await Promise.all(folderIds.map((folderId) => removeComicFromFolder(comicId, folderId)));
   }
-
-  const folderIds = await fetchComicFolderIds(comicId);
-  await Promise.all(folderIds.map((folderId) => removeComicFromFolder(comicId, folderId)));
-  return {
-    favorited: false,
-    nextStep: "none",
-  };
+  return { favorited, nextStep: "none" };
 }
 
 async function listFavoriteFolders(
   payload: FavoriteFolderPayload = {},
 ): Promise<ListFavoriteFoldersResult> {
+  if ((await loadCloudFavoriteSource()) === "favorites") {
+    return { items: [] };
+  }
   const folders = await fetchFolders();
   const comicId = String(payload.comicId ?? "").trim();
   const selected = comicId ? await fetchComicFolderIds(comicId).catch(() => [] as string[]) : [];
@@ -2214,6 +2331,9 @@ async function listFavoriteFolders(
 }
 
 async function moveFavoriteToFolder(payload: FavoriteFolderPayload = {}) {
+  if ((await loadCloudFavoriteSource()) === "favorites") {
+    throw new Error("请先将云收藏来源切换为书柜");
+  }
   const comicId = String(payload.comicId ?? "").trim();
   let folderId = String(payload.folderId ?? "").trim();
   const folderName = String(payload.folderName ?? "").trim();
@@ -2316,10 +2436,11 @@ async function isLegacyHost(): Promise<boolean> {
 }
 
 async function getSettingsBundle(): Promise<SettingsBundleContract> {
-  const [account, password, recommendEnabled] = await Promise.all([
+  const [account, password, recommendEnabled, favoriteSource] = await Promise.all([
     loadAuthAccount(),
     loadAuthPassword(),
     loadRecommendEnabled(),
+    loadCloudFavoriteSource(),
   ]);
   const legacyHost = await isLegacyHost();
   return {
@@ -2327,65 +2448,64 @@ async function getSettingsBundle(): Promise<SettingsBundleContract> {
     scheme: {
       version: "1.0.0",
       type: "settings",
-      sections: legacyHost
-        ? [
+      sections: [
+        ...(legacyHost
+          ? [
+              {
+                id: "account",
+                title: "账号",
+                fields: [
+                  {
+                    key: AUTH_ACCOUNT_CONFIG_KEY,
+                    kind: "text" as const,
+                    label: "邮箱",
+                    fnPath: "saveSettings",
+                  },
+                  {
+                    key: AUTH_PASSWORD_CONFIG_KEY,
+                    kind: "password" as const,
+                    label: "密码",
+                    fnPath: "saveSettings",
+                  },
+                ],
+              },
+            ]
+          : []),
+        {
+          id: "features",
+          title: "功能",
+          fields: [
             {
-              id: "account",
-              title: "账号",
-              fields: [
-                {
-                  key: AUTH_ACCOUNT_CONFIG_KEY,
-                  kind: "text",
-                  label: "邮箱",
-                  fnPath: "saveSettings",
-                },
-                {
-                  key: AUTH_PASSWORD_CONFIG_KEY,
-                  kind: "password",
-                  label: "密码",
-                  fnPath: "saveSettings",
-                },
-              ],
+              key: RECOMMEND_ENABLED_CONFIG_KEY,
+              kind: "switch",
+              label: "打开推荐功能",
+              fnPath: "saveSettings",
             },
             {
-              id: "features",
-              title: "功能",
-              fields: [
-                {
-                  key: RECOMMEND_ENABLED_CONFIG_KEY,
-                  kind: "switch",
-                  label: "打开推荐功能",
-                  fnPath: "saveSettings",
-                },
-              ],
-            },
-          ]
-        : [
-            {
-              id: "features",
-              title: "功能",
-              fields: [
-                {
-                  key: RECOMMEND_ENABLED_CONFIG_KEY,
-                  kind: "switch",
-                  label: "打开推荐功能",
-                  fnPath: "saveSettings",
-                },
+              key: CLOUD_FAVORITE_SOURCE_CONFIG_KEY,
+              kind: "select",
+              label: "云收藏来源",
+              options: [
+                { label: "喜爱列表", value: "favorites" },
+                { label: "书柜", value: "bookshelf" },
               ],
             },
           ],
+        },
+      ],
     },
     data: {
       canShowUserInfo: false,
-      values: legacyHost
-        ? {
-            [AUTH_ACCOUNT_CONFIG_KEY]: account,
-            [AUTH_PASSWORD_CONFIG_KEY]: password,
-            [RECOMMEND_ENABLED_CONFIG_KEY]: recommendEnabled,
-          }
-        : {
-            [RECOMMEND_ENABLED_CONFIG_KEY]: recommendEnabled,
-          },
+      values: {
+        ...(legacyHost
+          ? {
+              [AUTH_ACCOUNT_CONFIG_KEY]: account,
+              [AUTH_PASSWORD_CONFIG_KEY]: password,
+            }
+          : {}),
+        [RECOMMEND_ENABLED_CONFIG_KEY]: recommendEnabled,
+        [CLOUD_FAVORITE_SOURCE_CONFIG_KEY]: favoriteSource,
+      },
       canLogin: true,
     },
   };
@@ -2481,7 +2601,8 @@ async function getPluginHomePagesBundle(
 async function getPluginCloudFavoritePagesBundle(
   _payload: GetPluginCloudFavoritePagesBundlePayload = {},
 ): Promise<PluginCloudFavoritePagesBundleContract> {
-  const tabs: PluginHomeTab[] = [{ id: "cloudFavorite", title: "云端收藏", scene: cloudFavoriteScene }];
+  const scene = buildCloudFavoriteScene(await loadCloudFavoriteSource());
+  const tabs: PluginHomeTab[] = [{ id: "cloudFavorite", title: scene.title, scene }];
   return {
     source: PLUGIN_ID,
     scheme: { version: "1.0.0", type: "cloudFavoritePagesBundle" },
