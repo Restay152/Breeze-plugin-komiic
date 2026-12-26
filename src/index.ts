@@ -198,6 +198,7 @@ const API_BASE = "https://komiic.com";
 const AUTH_ACCOUNT_CONFIG_KEY = "auth.account";
 const AUTH_PASSWORD_CONFIG_KEY = "auth.password";
 const AUTH_TOKEN_CONFIG_KEY = "auth.token";
+const ACCESS_TOKEN_COOKIE = "komiic-access-token";
 const RECOMMEND_ENABLED_CONFIG_KEY = "feature.recommend.enabled";
 const CLOUD_FAVORITE_SOURCE_CONFIG_KEY = "feature.cloudFavorite.source";
 const REQUEST_TIMEOUT_MS = 30000;
@@ -476,6 +477,37 @@ async function saveAuthToken(token: string) {
   await saveConfigString(AUTH_TOKEN_CONFIG_KEY, normalized);
 }
 
+function getKomiicApiPath(url: string): string {
+  try {
+    const parsed = new URL(url, API_BASE);
+    return parsed.origin === API_BASE ? parsed.pathname : "";
+  } catch {
+    return "";
+  }
+}
+
+function readLoginToken(response: AxiosResponse<{ token?: string }>): string {
+  // The website uses an access-token cookie. Older login responses also return a token.
+  const rawCookies = response.headers["set-cookie"];
+  const cookies = Array.isArray(rawCookies) ? rawCookies : [String(rawCookies ?? "")];
+  for (const cookie of cookies) {
+    const match = cookie.match(/(?:^|,\s*)komiic-access-token=([^;,]+)/);
+    if (match?.[1]) return decodeURIComponent(match[1]).trim();
+  }
+  return String(response.data?.token ?? "").trim();
+}
+
+function isTokenExpired(token: string): boolean {
+  try {
+    const payload = token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+    const padded = payload.padEnd(Math.ceil(payload.length / 4) * 4, "=");
+    const expiresAt = Number(JSON.parse(atob(padded)).exp);
+    return Number.isFinite(expiresAt) && expiresAt * 1000 <= Date.now() + 30_000;
+  } catch {
+    return false;
+  }
+}
+
 function createGraphQlQuery(
   operationName: string,
   variables: Record<string, unknown>,
@@ -500,16 +532,18 @@ function createClient() {
   });
 
   client.interceptors.request.use(async (config: InternalAxiosRequestConfig) => {
-    const url = String(config.url ?? "");
-    const token = await loadAuthToken();
+    const path = getKomiicApiPath(String(config.url ?? ""));
+    const isImage = path.startsWith("/api/image/");
     const headers = AxiosHeaders.from(config.headers ?? {});
     const skipAuth =
       config.headers?.["x-komiic-skip-auth"] === "1" || headers.get("x-komiic-skip-auth") === "1";
     headers.delete("x-komiic-skip-auth");
-    if (!skipAuth && token) {
+    headers.delete("Authorization");
+    headers.delete("Cookie");
+    const token = !skipAuth && (isImage || path === "/api/query") ? await loadAuthToken() : "";
+    if (token) {
       headers.set("Authorization", `Bearer ${token}`);
-    } else {
-      headers.delete("Authorization");
+      headers.set("Cookie", `${ACCESS_TOKEN_COOKIE}=${encodeURIComponent(token)}`);
     }
     if (!headers.get("Referer")) {
       headers.set("Referer", `${API_BASE}/`);
@@ -517,7 +551,7 @@ function createClient() {
     if (!headers.get("User-Agent")) {
       headers.set("User-Agent", DEFAULT_USER_AGENT);
     }
-    if (url.startsWith("/api/image/")) {
+    if (isImage) {
       headers.set("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8");
     }
     config.headers = headers;
@@ -661,13 +695,12 @@ async function loginWithPassword(payload: LoginPayload = {}): Promise<LoginSubmi
           },
         },
       );
-      const token = String(response.data?.token ?? "").trim();
-      if (!token) {
+      const token = readLoginToken(response);
+      if (response.status < 200 || response.status >= 300 || !token) {
         const remoteMessage =
           extractRemoteErrorMessage(response.data) || `登录失败(${response.status})`;
         console.error("Komiic 登录失败: remote response", {
           status: response.status,
-          data: response.data,
         });
         throw new Error(remoteMessage);
       }
@@ -724,6 +757,17 @@ async function loginWithStoredCredentials() {
 async function canAutoLogin() {
   const [account, password] = await Promise.all([loadAuthAccount(), loadAuthPassword()]);
   return Boolean(account && String(password).trim());
+}
+
+async function prepareImageAuthentication(): Promise<string> {
+  const token = await loadAuthToken();
+  if (token && !isTokenExpired(token)) return token;
+  if (await canAutoLogin()) {
+    const result = await loginWithStoredCredentials();
+    return String(result.data?.token ?? "");
+  }
+  if (token) throw unauthorizedError();
+  return "";
 }
 
 async function ensureAuthenticated() {
@@ -1107,7 +1151,6 @@ async function fetchImagesByChapterId(chapterId: string) {
         }
       }`,
     ),
-    { skipAuth: true },
   );
   return Array.isArray(data.imagesByChapterId) ? data.imagesByChapterId : [];
 }
@@ -2394,23 +2437,50 @@ async function fetchImageBytes({
     return targetUrl;
   })();
 
-  const response = await http.get<ArrayBuffer>(requestUrl, {
-    responseType: "arraybuffer",
-    timeout: Math.max(0, Number(timeoutMs) || REQUEST_TIMEOUT_MS),
-    headers: {
-      ...Object.fromEntries(
-        Object.entries(externHeaders).map(([key, value]) => [key, String(value ?? "")]),
-      ),
-      Referer: referer,
-      Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-      "x-komiic-skip-auth": "1",
-    },
-  });
-  const bytes = new Uint8Array(response.data);
-  if (!bytes.byteLength) {
-    throw new Error("图片数据为空");
+  const authenticatedImage = getKomiicApiPath(targetUrl).startsWith("/api/image/");
+  const token = authenticatedImage ? await prepareImageAuthentication() : "";
+  const fetch = () =>
+    http.get<ArrayBuffer>(requestUrl, {
+      responseType: "arraybuffer",
+      timeout: Math.max(0, Number(timeoutMs) || REQUEST_TIMEOUT_MS),
+      headers: {
+        ...Object.fromEntries(
+          Object.entries(externHeaders).map(([key, value]) => [key, String(value ?? "")]),
+        ),
+        Referer: referer,
+        Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        ...(authenticatedImage ? {} : { "x-komiic-skip-auth": "1" }),
+      },
+    });
+  try {
+    let response: AxiosResponse<ArrayBuffer>;
+    try {
+      response = await fetch();
+    } catch (error) {
+      if (
+        !authenticatedImage ||
+        !token ||
+        !axios.isAxiosError(error) ||
+        error.response?.status !== 401 ||
+        !(await canAutoLogin())
+      ) {
+        throw error;
+      }
+      // Concurrent image requests can share a newly refreshed token.
+      if ((await loadAuthToken()) === token) await loginWithStoredCredentials();
+      response = await fetch();
+    }
+    const bytes = new Uint8Array(response.data);
+    if (!bytes.byteLength) throw new Error("图片数据为空");
+    return bytes;
+  } catch (error) {
+    if (authenticatedImage && axios.isAxiosError(error) && error.response?.status === 402) {
+      error.message = token
+        ? "HTTP 402：已携带 Komiic 账号凭据，请在官网检查登录状态和剩余图片额度"
+        : "HTTP 402：Komiic 访客图片额度已用完，请登录账号后重试";
+    }
+    throw error;
   }
-  return bytes;
 }
 
 function compareVersions(a: string, b: string): number {
